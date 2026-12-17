@@ -1,0 +1,82 @@
+# Compila la APK de Peanuts Native (app de prueba "Peanuts test", id dev.nxnative.android.peanutstest) en un runner de GitHub.
+# Se lanza a mano: pestaña Actions > build-apk > Run workflow. La APK queda como "artifact" al terminar.
+# Sigue los pasos que documenta el proyecto: peanuts/scripts/ondevice-stage.sh (el stage del packer, en Linux) y
+# ./gradlew apk -PnxApp=peanuts ... (peanuts-docs/development/NEW-GAME.md, paso 6).
+name: build-apk
+
+on:
+  workflow_dispatch:
+    inputs:
+      games:
+        description: Title IDs de los juegos que lleva la APK (separados por comas). Cuantos menos, más rápido compila
+        default: '010028600EBDA000,0100152000022000'   # Super Mario 3D World + Bowser's Fury, Mario Kart 8 Deluxe
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  apk:
+    name: APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      NDK_VERSION: 28.2.13676358   # android/app/build.gradle ndkVersion
+      WORK: ${{ github.workspace }}/../peanuts-work
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-dotnet@v4   # el traductor de shaders (NativeAOT) pide el SDK de .NET 10
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Paquetes del sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh ninja-build cmake clang lld zlib1g-dev curl python3
+
+      - name: Android SDK y NDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Stage del packer (CPython, traductor, SPIRV-Tools)
+        run: |
+          mkdir -p "$WORK"
+          zsh peanuts/scripts/ondevice-stage.sh "$WORK"
+
+      - name: Compilar la APK
+        working-directory: android/app
+        run: |
+          chmod +x gradlew
+          ./gradlew apk --no-daemon \
+            -PnxApp=peanuts -PnxAppId=peanutstest -PnxLabel="Peanuts test" \
+            -PnxGames="${{ inputs.games }}" \
+            -PnxPackStage="$WORK/stage"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-apk
+          path: android/app/out/*.apk
+          if-no-files-found: error
+
+      - name: Logs del stage (si algo falló)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-stage
+          path: ${{ env.WORK }}/build/*.log
+          if-no-files-found: ignore
